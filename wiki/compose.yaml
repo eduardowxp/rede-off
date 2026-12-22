@@ -1,0 +1,28 @@
+name: wiki
+
+services:
+  wiki:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: localhost/wiki:latest
+    container_name: wiki
+    ports:
+      - "${WIKI_BIND:-127.0.0.1}:${WIKI_PORT:-8150}:8000"
+    security_opt:
+      - label=disable
+    volumes:
+      - type: bind
+        source: "${WIKI_DIR:-./acervo}"
+        target: /data
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - lab
+    restart: unless-stopped
+
+networks:
+  lab:
+    name: lab
+    external: true

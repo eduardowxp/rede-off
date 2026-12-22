@@ -1,0 +1,24 @@
+FROM docker.io/library/python:3.12-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=docker.io/denoland/deno:bin-2.9.9 /deno /usr/local/bin/deno
+
+WORKDIR /srv
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Atualize a versão em revisão ou use YTDLP_VERSION para testar outra versão.
+ARG YTDLP_VERSION=2026.12.06
+RUN pip install --no-cache-dir "yt-dlp[default]==${YTDLP_VERSION}"
+
+COPY app ./app
+
+ENV DL_VIDEOS_DIR=/videos \
+    DL_MUSIC_DIR=/music \
+    DL_DATA_DIR=/data \
+    PYTHONUNBUFFERED=1
+EXPOSE 8000
+CMD ["python", "-m", "app.serve"]

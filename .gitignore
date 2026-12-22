@@ -1,0 +1,79 @@
+# ==========================================
+# REGRAS DE PRIVACIDADE E SEGURANÇA (REDE-OFF)
+# ==========================================
+
+# 1. Arquivos de ambiente e segredos locais (NUNCA versionar senhas, PINs ou caminhos)
+.env
+*.env
+**/.env
+**/.env.*
+!.env.example
+!**/.env.example
+
+# 2. Chaves e backups da VPN WireGuard (sigilo absoluto)
+lab/backup/
+**/vpn-*.json
+**/*.key
+**/*.keystore
+**/*.jks
+**/*.p12
+**/*.conf
+!default.conf.example
+!ferramentas/nginx.conf
+!lab/isolamento/squid.conf
+
+# 3. Arquivos gerados dinamicamente pelo proxy e DNS do lab
+lab/generated/
+
+# 4. Bancos de dados locais e dados de usuários (histórico, miniaturas, progresso)
+*.db
+*.db-journal
+*.sqlite*
+**/data/
+**/.privado
+
+# 5. Mídias, downloads e arquivos recebidos
+teletransporte/data/
+ferramentas/editor/rascunho/
+**/*.mp4
+**/*.mkv
+**/*.mp3
+**/*.flac
+**/*.epub
+**/*.pdf
+**/*.cbz
+**/*.cbr
+
+# 6. Backups, temporários e caches
+temp/
+*.diff
+*.patch
+*.zip
+!/design/silica/silica-2.0.zip
+*.bak*
+**/*.bak*
+*.tmp
+*~
+.DS_Store
+Thumbs.db
+__pycache__/
+**/*.pyc
+**/*.pyo
+.pytest_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+venv/
+.venv/
+.idea/
+**/.gradle/
+**/.kotlin/
+**/local.properties
+**/.vazio/
+.vscode/
+
+# 7. Sub-repositórios antigos
+**/.git.bak/
+.arquivo-local/

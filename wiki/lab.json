@@ -1,0 +1,30 @@
+{
+  "id": "wiki",
+  "name": "wiki_",
+  "description": "Wikipédia offline",
+  "icon": "W",
+  "container": "wiki",
+  "port": 8000,
+  "acoes": [
+    {
+      "id": "pasta",
+      "titulo": "Abrir pasta da Wikipédia",
+      "descricao": "Abra a pasta para trocar manualmente os arquivos ZIM.",
+      "comando": "./wiki.sh pasta"
+    },
+    {
+      "id": "acervo",
+      "titulo": "Ver edições do acervo",
+      "descricao": "Mostra os arquivos ZIM na pasta configurada.",
+      "comando": "./wiki.sh acervo",
+      "interativo": false
+    },
+    {
+      "id": "atualizar",
+      "titulo": "Atualizar servidor Kiwix",
+      "descricao": "Reconstrói o servidor. Para atualizar os artigos, substitua o ZIM e reinicie o Wiki.",
+      "comando": "./wiki.sh update",
+      "interativo": false
+    }
+  ]
+}

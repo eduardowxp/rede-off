@@ -1,0 +1,976 @@
+"""Janela principal da Rádio Pirata com o tema Fósforo (PySide6 + libmpv)."""
+from __future__ import annotations
+
+import random
+import re
+import subprocess
+import sys
+from pathlib import Path
+from PySide6.QtCore import QObject, QRect, QRunnable, QSettings, QSize, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtGui import QColor, QPalette, QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSlider,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from api_client import PirataClient, PirataError
+from audio_engine import MpvAudioEngine
+from audio_visualizer import WaveformBars
+
+ICON_PATH = Path(__file__).resolve().parent.parent / "app" / "static" / "icons" / "icon-512.png"
+
+sys.path.append(str(Path(__file__).resolve().parents[2] / "desktop"))
+from silica3.vault import VaultDialog, lock_icon
+from fosforo import FloatingFrame, Appearance, COLORS, load_appearance, save_appearance, stylesheet
+from radio_theme import RADIO_QSS, AlbumPanel, ListHeading, RecordCover, control_icon
+
+
+def _fmt_time(sec: float) -> str:
+    s = max(0, int(sec))
+    m, s = divmod(s, 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+class _CoverSignals(QObject):
+    loaded = Signal(str, bytes)
+
+
+class _CoverTask(QRunnable):
+    def __init__(self, client: PirataClient, path: str, signals: _CoverSignals):
+        super().__init__()
+        self.client = client
+        self.path = path
+        self.signals = signals
+
+    def run(self) -> None:
+        data = self.client.get_bytes(self.path, timeout=4.0)
+        if data:
+            self.signals.loaded.emit(self.path, data)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, client: PirataClient, *, load_library: bool = True):
+        super().__init__()
+        self.setObjectName("radioWindow")
+        self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.client = client
+        self._settings = QSettings("rede-off", "radio-pirata")
+        self.color, self.light = load_appearance(self._settings)
+        self.accent = COLORS[self.color]
+        self._ended = True
+        self.setWindowTitle("Rádio Pirata")
+        self.resize(1000, 760)
+        if ICON_PATH.is_file():
+            self.setWindowIcon(QIcon(str(ICON_PATH)))
+
+        self.engine = MpvAudioEngine(self)
+        self.engine.position_changed.connect(self._on_pos)
+        self.engine.paused_changed.connect(self._on_paused)
+        self.engine.eof_reached.connect(self._on_eof)
+        self.engine.playback_failed.connect(self._on_playback_failed)
+
+        self._queue: list[dict] = []
+        self._queue_idx = -1
+        self._shuffle = False
+        self._repeat = 0  # 0: off, 1: all, 2: one
+        self._speeds = [1.0, 1.25, 1.5, 0.75]
+        self._speed_idx = 0
+        self._seeking = False
+        self._duration = 0.0
+        self._vault_open = False
+
+        self._cover_cache: dict[str, bytes] = {}
+        self._cover_targets: dict[str, list[QListWidgetItem]] = {}
+        self._current_cover_path: str | None = None
+        self._cover_signals = _CoverSignals()
+        self._cover_signals.loaded.connect(self._on_cover_loaded)
+        self._pool = QThreadPool.globalInstance()
+
+        self._lib_mode = "artists"  # artists | artist | album | search
+        self._lib_artist: dict | None = None
+        self._lib_album: dict | None = None
+        self._pl_current: dict | None = None
+
+        central = FloatingFrame()
+        self.setCentralWidget(central)
+        self._panel_layout = QHBoxLayout(central)
+        self._panel_layout.setContentsMargins(*([central.margin] * 4))
+        self._panel_layout.setSpacing(0)
+        self._compact_geometry: QRect | None = None
+
+        # ---- Painel esquerdo: Player com o tema Fósforo ----
+        self.player_card = AlbumPanel()
+        self.player_card.album_light = self._settings.value("albumLight", True, type=bool)
+        self.player_card.setObjectName("playerCard")
+        self.player_card.setMinimumWidth(368)
+        self.player_card.setMaximumWidth(448)
+        pl = QVBoxLayout(self.player_card)
+        pl.setContentsMargins(16, 16, 16, 16)
+        pl.setSpacing(8)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+        self.btn_toggle_list = QPushButton("≡ Lista")
+        self.btn_toggle_list.setCheckable(True)
+        self.btn_toggle_list.setChecked(True)
+        self.btn_toggle_list.clicked.connect(self._toggle_side_panel)
+
+        btn_open = QPushButton("Abrir")
+        btn_open.setToolTip("Abrir arquivos de áudio (Ctrl+O)")
+        btn_open.clicked.connect(self._choose_local_files)
+
+        self.btn_rescan = QPushButton("↻")
+        self.btn_rescan.clicked.connect(self._rescan)
+
+        self.btn_vault = QPushButton(lock_icon(), "")
+        self.btn_vault.clicked.connect(self._toggle_vault)
+
+        self.btn_theme = QPushButton("◐ Aparência")
+        self.btn_theme.setToolTip("Aparência")
+        self.btn_theme.setAccessibleName("Aparência")
+        self.btn_theme.clicked.connect(self._appearance)
+
+        top_row.addWidget(self.btn_toggle_list)
+        top_row.addWidget(btn_open)
+        top_row.addStretch(1)
+        top_row.addWidget(self.btn_theme)
+        top_row.addWidget(self.btn_rescan)
+        top_row.addWidget(self.btn_vault)
+
+        header = QHBoxLayout()
+        brand = QLabel("Rádio Pirata")
+        brand.setObjectName("brand")
+        header.addWidget(brand)
+        header.addStretch()
+        self.status = QLabel("●  EM ESPERA")
+        self.status.setObjectName("indicator")
+        header.addWidget(self.status)
+        for symbol, name, action in (("minimize", "Minimizar", self.showMinimized),
+                                     ("close", "Fechar", self.close)):
+            control_button = QPushButton(control_icon(symbol), "")
+            control_button.setObjectName("windowButton")
+            control_button.setFixedSize(28, 28)
+            control_button.setAccessibleName(name)
+            control_button.setToolTip(name)
+            control_button.clicked.connect(action)
+            header.addWidget(control_button)
+        pl.addLayout(header)
+        pl.addLayout(top_row)
+        self.lbl_cover = RecordCover()
+        self.player_card.glow_target = self.lbl_cover
+        pl.addWidget(self.lbl_cover, stretch=1)
+
+        self.wave = WaveformBars(count=34, read_level=self.engine.audio_level)
+        pl.addWidget(self.wave)
+
+        self.lbl_title = QLabel("Escolha uma faixa")
+        self.lbl_title.setTextFormat(Qt.TextFormat.PlainText)
+        self.lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_title.setWordWrap(True)
+        self.lbl_title.setObjectName("lbl_title")
+        pl.addWidget(self.lbl_title)
+
+        self.lbl_artist = QLabel("Abra um arquivo ou explore a biblioteca")
+        self.lbl_artist.setTextFormat(Qt.TextFormat.PlainText)
+        self.lbl_artist.setWordWrap(True)
+        self.lbl_artist.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_artist.setObjectName("lbl_artist")
+        pl.addWidget(self.lbl_artist)
+
+        self.lbl_album = QLabel("")
+        self.lbl_album.setTextFormat(Qt.TextFormat.PlainText)
+        self.lbl_album.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_album.setWordWrap(True)
+        self.lbl_album.setObjectName("lbl_album")
+        self.lbl_album.hide()
+        pl.addWidget(self.lbl_album)
+
+        seek_row = QHBoxLayout()
+        seek_row.setSpacing(8)
+        self.lbl_pos = QLabel("0:00")
+        self.lbl_pos.setObjectName("lbl_pos")
+        self.seek_slider = QSlider(Qt.Orientation.Horizontal)
+        self.seek_slider.setRange(0, 1000)
+        self.seek_slider.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
+        self.seek_slider.sliderReleased.connect(self._on_seek_released)
+        self.lbl_dur = QLabel("0:00")
+        self.lbl_dur.setObjectName("lbl_dur")
+        seek_row.addWidget(self.lbl_pos)
+        seek_row.addWidget(self.seek_slider, stretch=1)
+        seek_row.addWidget(self.lbl_dur)
+        pl.addLayout(seek_row)
+
+        transport = QFrame()
+        transport.setObjectName("transportBox")
+        tr_lay = QHBoxLayout(transport)
+        tr_lay.setContentsMargins(0, 0, 0, 0)
+        tr_lay.setSpacing(8)
+
+        def control(symbol, name, text=""):
+            button = QPushButton(text)
+            button.setObjectName("transport")
+            button.setAccessibleName(name)
+            button.setToolTip(name)
+            button.setIcon(control_icon(symbol))
+            button.setIconSize(QSize(18, 18))
+            button.setFixedSize(72 if text else 36, 36)
+            return button
+
+        self.btn_shuffle = control("shuffle", "Ordem aleatória")
+        self.btn_shuffle.setCheckable(True)
+        self.btn_shuffle.clicked.connect(self._toggle_shuffle)
+
+        self.btn_prev = control("prev", "Faixa anterior")
+        self.btn_prev.clicked.connect(self.play_prev)
+
+        self.btn_play = QPushButton(control_icon("play", "#111315"), "")
+        self.btn_play.setIconSize(QSize(26, 26))
+        self.btn_play.setObjectName("btnPlay")
+        self.btn_play.setFixedSize(48, 48)
+        self.btn_play.clicked.connect(self._toggle_play)
+
+        self.btn_next = control("next", "Próxima faixa")
+        self.btn_next.clicked.connect(self.play_next)
+
+        self.btn_repeat = control("repeat", "Repetição")
+        self.btn_repeat.clicked.connect(self._cycle_repeat)
+
+        tr_lay.addStretch(1)
+        tr_lay.addWidget(self.btn_shuffle)
+        tr_lay.addWidget(self.btn_prev)
+        tr_lay.addWidget(self.btn_play)
+        tr_lay.addWidget(self.btn_next)
+        tr_lay.addWidget(self.btn_repeat)
+        tr_lay.addStretch(1)
+        pl.addWidget(transport)
+
+        sec_row = QHBoxLayout()
+        sec_row.setSpacing(8)
+        btn_back10 = control("back", "Voltar 10 segundos", "10 s")
+        btn_back10.clicked.connect(lambda: self.engine.seek(-10))
+        self.btn_speed = QPushButton("1.0×")
+        self.btn_speed.setObjectName("speed")
+        self.btn_speed.setToolTip("Velocidade de reprodução")
+        self.btn_speed.clicked.connect(self._cycle_speed)
+        btn_fwd10 = control("forward", "Avançar 10 segundos", "10 s")
+        btn_fwd10.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        btn_fwd10.clicked.connect(lambda: self.engine.seek(10))
+        sec_row.addStretch(1)
+        sec_row.addWidget(btn_back10)
+        sec_row.addWidget(self.btn_speed)
+        sec_row.addWidget(btn_fwd10)
+        sec_row.addStretch(1)
+        pl.addLayout(sec_row)
+
+        divider = QFrame()
+        divider.setObjectName("volumeDivider")
+        divider.setFixedHeight(1)
+        pl.addSpacing(4)
+        pl.addWidget(divider)
+        vol_row = QHBoxLayout()
+        vol_row.setSpacing(8)
+        self.btn_mute = control("sound", "Silenciar (M)")
+        self.btn_mute.clicked.connect(self._toggle_mute)
+        self.vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self.vol_slider.setObjectName("volume")
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.setValue(100)
+        self.vol_slider.valueChanged.connect(self.engine.set_volume)
+        self.volume_percent = QLabel("100%")
+        self.volume_percent.setObjectName("volumePercent")
+        self.volume_percent.setFixedWidth(40)
+        self.vol_slider.valueChanged.connect(lambda value: self.volume_percent.setText(f"{value}%"))
+        vol_row.addStretch(1)
+        vol_row.addWidget(self.btn_mute)
+        vol_row.addWidget(self.vol_slider, stretch=4)
+        vol_row.addWidget(self.volume_percent)
+        vol_row.addStretch(1)
+        pl.addLayout(vol_row)
+
+        self.notice = QLabel()
+        self.notice.setTextFormat(Qt.TextFormat.PlainText)
+        self.notice.setWordWrap(True)
+        self.notice.setStyleSheet("color:#ffc296; font-size:12px")
+        self.notice.hide()
+        pl.addWidget(self.notice)
+        self.notice_timer = QTimer(self)
+        self.notice_timer.setSingleShot(True)
+        self.notice_timer.timeout.connect(self.notice.hide)
+        self._panel_layout.addWidget(self.player_card)
+
+        self.sep_line = QFrame()
+        self.sep_line.setObjectName("sepLine")
+        self.sep_line.setFixedWidth(1)
+        self._panel_layout.addWidget(self.sep_line)
+
+        # ---- Painel direito: Lista / Biblioteca / Playlists ----
+        self.side_card = QWidget()
+        self.side_card.setObjectName("sideCard")
+        sl = QVBoxLayout(self.side_card)
+        sl.setContentsMargins(24, 12, 12, 12)
+        sl.setSpacing(16)
+
+        search_row = QHBoxLayout()
+        search_row.setSpacing(8)
+        heading = QLabel("Acervo")
+        heading.setObjectName("sectionHeading")
+        sl.addWidget(heading)
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("buscar músicas, álbuns, artistas...")
+        self.search_input.returnPressed.connect(self._do_search)
+        btn_search = QPushButton("Buscar")
+        btn_search.setObjectName("btnGold")
+        btn_search.clicked.connect(self._do_search)
+        search_row.addWidget(self.search_input, stretch=1)
+        search_row.addWidget(btn_search)
+        sl.addLayout(search_row)
+
+        self.tabs = QTabWidget()
+        sl.addWidget(self.tabs, stretch=1)
+
+        # Aba 0: Fila atual
+        queue_tab = QWidget()
+        ql = QVBoxLayout(queue_tab)
+        ql.setContentsMargins(0, 8, 0, 0)
+        self.queue_list = QListWidget()
+        self.queue_list.itemClicked.connect(self._on_queue_clicked)
+        ql.addWidget(self.queue_list)
+        self.tabs.addTab(queue_tab, "Fila")
+
+        # Aba 1: Biblioteca (Artistas -> Álbuns -> Faixas)
+        lib_tab = QWidget()
+        ll = QVBoxLayout(lib_tab)
+        ll.setContentsMargins(0, 8, 0, 0)
+        ll.setSpacing(8)
+
+        lib_nav = QHBoxLayout()
+        self.btn_lib_back = QPushButton("← voltar")
+        self.btn_lib_back.clicked.connect(self._lib_go_back)
+        self.btn_lib_back.hide()
+        self.lbl_lib_title = ListHeading("Artistas")
+        self.lbl_lib_title.setObjectName("lbl_lib_title")
+        self.btn_play_all = QPushButton("▶ tocar tudo")
+        self.btn_play_all.setObjectName("btnGold")
+        self.btn_play_all.clicked.connect(self._play_current_album)
+        self.btn_play_all.hide()
+        self.btn_start_service = QPushButton("Ligar rádio")
+        self.btn_start_service.setObjectName("btnGold")
+        self.btn_start_service.clicked.connect(self._start_service)
+        self.btn_start_service.hide()
+        lib_nav.addWidget(self.btn_lib_back)
+        lib_nav.addStretch(1)
+        lib_nav.addWidget(self.btn_start_service)
+        lib_nav.addWidget(self.btn_play_all)
+        ll.addLayout(lib_nav)
+        ll.addWidget(self.lbl_lib_title)
+
+        self.lib_list = QListWidget()
+        self.lib_list.setIconSize(QSize(44, 44))
+        self.lib_list.itemClicked.connect(self._on_lib_clicked)
+        ll.addWidget(self.lib_list, stretch=1)
+        self.tabs.addTab(lib_tab, "Biblioteca")
+
+        # Aba 2: Playlists
+        pl_tab = QWidget()
+        pl_lay = QVBoxLayout(pl_tab)
+        pl_lay.setContentsMargins(0, 8, 0, 0)
+        pl_lay.setSpacing(8)
+
+        pl_nav = QHBoxLayout()
+        self.btn_pl_back = QPushButton("← playlists")
+        self.btn_pl_back.clicked.connect(self._load_playlists)
+        self.btn_pl_back.hide()
+        self.lbl_pl_title = ListHeading("Playlists")
+        self.lbl_pl_title.setObjectName("lbl_pl_title")
+        self.btn_pl_play = QPushButton("▶ tocar")
+        self.btn_pl_play.setObjectName("btnGold")
+        self.btn_pl_play.clicked.connect(self._play_current_playlist)
+        self.btn_pl_play.hide()
+        pl_nav.addWidget(self.btn_pl_back)
+        pl_nav.addStretch(1)
+        pl_nav.addWidget(self.btn_pl_play)
+        pl_lay.addLayout(pl_nav)
+        pl_lay.addWidget(self.lbl_pl_title)
+
+        self.pl_list = QListWidget()
+        self.pl_list.itemClicked.connect(self._on_pl_clicked)
+        pl_lay.addWidget(self.pl_list, stretch=1)
+        self.tabs.addTab(pl_tab, "Playlists")
+
+        self.tabs.setCurrentIndex(1 if load_library else 0)
+        self._panel_layout.addWidget(self.side_card, stretch=1)
+
+        for widget, name in ((self.btn_play, "Reproduzir"), (self.btn_next, "Próxima faixa"),
+                             (self.btn_prev, "Faixa anterior"), (self.seek_slider, "Posição da faixa"),
+                             (self.vol_slider, "Volume"), (self.btn_rescan, "Reescanear músicas"),
+                             (self.btn_vault, "Cofre"), (self.search_input, "Buscar músicas, álbuns ou artistas")):
+            widget.setAccessibleName(name)
+            widget.setToolTip(name)
+        self._apply_theme()
+        central.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        central.setFocus()
+        self.setTabOrder(central, self.btn_toggle_list)
+        self._setup_shortcuts()
+        for view in (self.lib_list, self.pl_list, self.queue_list):
+            for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                shortcut = QShortcut(QKeySequence(key), view)
+                shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+                shortcut.activated.connect(lambda view=view: self._activate_row(view))
+        self._library_attempted = load_library
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        if load_library:
+            QTimer.singleShot(50, self._bootstrap)
+
+    @staticmethod
+    def _activate_row(view):
+        item = view.currentItem()
+        if item is not None:
+            view.itemClicked.emit(item)
+
+    def _setup_shortcuts(self) -> None:
+        QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._shortcut_pause)
+        QShortcut(QKeySequence(Qt.Key.Key_Left), self, lambda: self._shortcut_seek(-10))
+        QShortcut(QKeySequence(Qt.Key.Key_Right), self, lambda: self._shortcut_seek(10))
+        QShortcut(QKeySequence("M"), self, self._toggle_mute)
+        QShortcut(QKeySequence("L"), self, self._toggle_list_shortcut)
+        QShortcut(QKeySequence("/"), self, self._focus_search)
+        QShortcut(QKeySequence.StandardKey.Open, self, self._choose_local_files)
+
+    def _choose_local_files(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Abrir músicas", str(Path.home()),
+            "Áudio (*.mp3 *.flac *.ogg *.oga *.opus *.m4a *.m4b *.aac *.wav *.wma *.aiff *.ape *.mka);;Todos os arquivos (*)",
+        )
+        if files:
+            self.open_local_files(files)
+
+    def open_local_files(self, files: list[str]) -> None:
+        paths = [path for name in files if (path := Path(name).absolute()).is_file()]
+        if not paths:
+            self._notice("Nenhum arquivo local disponível para abrir.", 6000)
+            return
+        self.tabs.setCurrentIndex(0)
+        self._set_queue_and_play([
+            {"title": path.stem, "artist": "Arquivo local", "album": path.parent.name, "local_path": str(path)}
+            for path in paths
+        ], 0)
+        if len(paths) != len(files):
+            self._notice("Alguns arquivos não puderam ser abertos.", 6000)
+
+    def _on_tab_changed(self, index: int) -> None:
+        if index > 0 and not self._library_attempted:
+            self._library_attempted = True
+            self._bootstrap()
+
+    def _shortcut_pause(self) -> None:
+        focused = self.focusWidget()
+        if isinstance(focused, QPushButton):
+            focused.click()
+        elif not self.search_input.hasFocus():
+            self._toggle_play()
+
+    def _shortcut_seek(self, sec: float) -> None:
+        if not self.search_input.hasFocus():
+            self.engine.seek(sec)
+
+    def _toggle_list_shortcut(self) -> None:
+        if not self.search_input.hasFocus():
+            self.btn_toggle_list.click()
+
+    def _focus_search(self) -> None:
+        if not self.side_card.isVisible():
+            self.btn_toggle_list.setChecked(True)
+            self._toggle_side_panel(True)
+        self.search_input.setFocus()
+        self.search_input.selectAll()
+
+    def _toggle_side_panel(self, visible: bool) -> None:
+        if visible == (not self.side_card.isHidden()):
+            return
+        if visible:
+            compact = self.geometry()
+            self._compact_geometry = compact
+            frame = self.frameGeometry()
+            available = self.screen().availableGeometry()
+            room_left = frame.left() - available.left()
+            room_right = available.right() - frame.right()
+            width = max(compact.width(), min(900, compact.width() + room_left + room_right))
+            extra = width - compact.width()
+            open_left = extra > room_right and room_left > room_right
+            # Só desloca a janela expandida se nenhum lado tiver espaço para a lista toda.
+            preferred_x = compact.x() - extra if open_left else compact.x()
+            left = compact.x() - room_left
+            right = compact.x() + room_right - extra
+            expanded = QRect(max(left, min(preferred_x, right)), compact.y(), width, compact.height())
+
+            direction = QHBoxLayout.Direction.RightToLeft if open_left else QHBoxLayout.Direction.LeftToRight
+            self._panel_layout.setDirection(direction)
+            self.setMaximumWidth(16777215)
+            self.player_card.setFixedWidth(compact.width() - 2 * FloatingFrame.margin)
+            self.side_card.show()
+            self.sep_line.show()
+            self.setMinimumWidth(min(780, width))
+            self.setGeometry(expanded)
+        else:
+            compact = self._compact_geometry or QRect(self.geometry().topLeft(), QSize(436, self.height()))
+            self.side_card.hide()
+            self.sep_line.hide()
+            self.player_card.setMinimumWidth(368)
+            self.player_card.setMaximumWidth(16777215)
+            self.setMinimumWidth(392)
+            self.setMaximumWidth(448)
+            self.setGeometry(compact)
+
+    def _bootstrap(self) -> None:
+        try:
+            st = self.client.state()
+            self._vault_open = bool(st.get("open", False))
+            self.btn_vault.setIcon(lock_icon(self._vault_open))
+            self.btn_vault.setToolTip("Trancar cofre" if self._vault_open else "Abrir cofre")
+        except PirataError as e:
+            self._show_offline(str(e))
+            return
+        self._load_artists()
+        self._load_playlists()
+
+    def _notice(self, text, duration):
+        self.notice.setText(text)
+        self.notice.show()
+        self.notice_timer.start(duration)
+
+    def _show_offline(self, msg: str) -> None:
+        self.lbl_lib_title.setText("⚠  Biblioteca offline")
+        self.btn_start_service.show()
+        self._notice(msg, 6000)
+
+    def _start_service(self) -> None:
+        sh = Path(__file__).resolve().parent.parent / "radiox.sh"
+        if sh.is_file():
+            subprocess.Popen([str(sh), "start"])
+            QTimer.singleShot(3000, self._bootstrap)
+
+    def _rescan(self) -> None:
+        try:
+            self.client.rescan()
+            QTimer.singleShot(1200, self._bootstrap)
+        except PirataError as e:
+            QMessageBox.warning(self, "Rádio Pirata", str(e))
+
+    def _toggle_vault(self) -> None:
+        if self._vault_open:
+            try:
+                self.client.lock()
+            except PirataError:
+                pass
+            self._bootstrap()
+            return
+        dialog = VaultDialog(self, "Cofre da Rádio Pirata")
+
+        def submit(pin):
+            try:
+                self.client.unlock(pin)
+            except PirataError as exc:
+                dialog.complete(str(exc))
+            else:
+                dialog.complete()
+
+        dialog.submitted.connect(submit)
+        if dialog.exec():
+            self._bootstrap()
+        dialog.deleteLater()
+
+    # ---- Capas assíncronas ----
+    def _request_cover(self, path: str, item: QListWidgetItem | None = None) -> None:
+        if path in self._cover_cache:
+            if item is not None:
+                self._apply_item_icon(item, self._cover_cache[path])
+            if path == self._current_cover_path:
+                self._apply_main_cover(self._cover_cache[path])
+            return
+        if item is not None:
+            self._cover_targets.setdefault(path, []).append(item)
+        self._pool.start(_CoverTask(self.client, path, self._cover_signals))
+
+    def _on_cover_loaded(self, path: str, data: bytes) -> None:
+        self._cover_cache[path] = data
+        for item in self._cover_targets.pop(path, []):
+            try:
+                self._apply_item_icon(item, data)
+            except RuntimeError:
+                pass
+        if path == self._current_cover_path:
+            self._apply_main_cover(data)
+
+    def _apply_item_icon(self, item: QListWidgetItem, data: bytes) -> None:
+        pix = QPixmap()
+        if pix.loadFromData(data):
+            item.setIcon(QIcon(pix.scaled(44, 44, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)))
+
+    def _apply_main_cover(self, data: bytes) -> None:
+        pix = QPixmap()
+        if pix.loadFromData(data):
+            self.lbl_cover.setPixmap(pix)
+            self.player_card.set_album(pix)
+
+    # ---- Biblioteca & Playlists ----
+    def _load_artists(self) -> None:
+        self._lib_mode = "artists"
+        self.btn_lib_back.hide()
+        self.btn_play_all.hide()
+        self.btn_start_service.hide()
+        self.lbl_lib_title.setText("Artistas")
+        self._cover_targets.clear()
+        self.lib_list.clear()
+        try:
+            artists = self.client.artists()
+        except PirataError as e:
+            QMessageBox.warning(self, "Rádio Pirata", str(e))
+            return
+        for ar in artists:
+            item = QListWidgetItem(f"{ar['name']}  ({ar.get('albums', 0)} álbuns)")
+            item.setData(Qt.ItemDataRole.UserRole, ("artist", ar["id"]))
+            self.lib_list.addItem(item)
+            if ar.get("cov"):
+                self._request_cover(self.client.cover_path("artist", ar["id"]), item)
+
+    def _load_artist(self, artist_id: str) -> None:
+        try:
+            data = self.client.artist(artist_id)
+        except PirataError as e:
+            QMessageBox.warning(self, "Rádio Pirata", str(e))
+            return
+        self._lib_mode = "artist"
+        self._lib_artist = data
+        self.btn_lib_back.show()
+        self.btn_play_all.hide()
+        self.lbl_lib_title.setText(data["name"])
+        self._cover_targets.clear()
+        self.lib_list.clear()
+        for al in data.get("albums", []):
+            item = QListWidgetItem(f"{al['name']}  ({al.get('tracks', 0)} faixas)")
+            item.setData(Qt.ItemDataRole.UserRole, ("album", al["id"]))
+            self.lib_list.addItem(item)
+            if al.get("cov"):
+                self._request_cover(self.client.cover_path("album", al["id"]), item)
+
+    def _load_album(self, album_id: str) -> None:
+        try:
+            data = self.client.album(album_id)
+        except PirataError as e:
+            QMessageBox.warning(self, "Rádio Pirata", str(e))
+            return
+        self._lib_mode = "album"
+        self._lib_album = data
+        self.btn_lib_back.show()
+        self.btn_play_all.show()
+        artist = (data.get("artist") or "").strip()
+        album = data["name"].strip()
+        # Algumas pastas já trazem o artista no início do nome do álbum.
+        prefix = re.match(rf"{re.escape(artist)}\s+[-–—]\s+(.+)", album, re.IGNORECASE)
+        if artist and prefix:
+            album = f"{album[:len(artist)]} — {prefix.group(1)}"
+        elif artist:
+            album = f"{artist} — {album}"
+        self.lbl_lib_title.setText(album)
+        self._cover_targets.clear()
+        self.lib_list.clear()
+        tracks = data.get("tracks", [])
+        for idx, tr in enumerate(tracks, start=1):
+            item = QListWidgetItem(f"{idx:02d}  {tr['title']}")
+            item.setData(Qt.ItemDataRole.UserRole, ("track", idx - 1, tracks))
+            self.lib_list.addItem(item)
+
+    def _do_search(self) -> None:
+        q = self.search_input.text().strip()
+        if not q:
+            self._load_artists()
+            self.tabs.setCurrentIndex(1)
+            return
+        try:
+            res = self.client.search(q)
+        except PirataError as e:
+            QMessageBox.warning(self, "Busca", str(e))
+            return
+        self._lib_mode = "search"
+        self.btn_lib_back.show()
+        self.btn_play_all.hide()
+        self.lbl_lib_title.setText(f'busca: "{q}"')
+        self._cover_targets.clear()
+        self.lib_list.clear()
+        self.tabs.setCurrentIndex(1)
+
+        for ar in res.get("artists", []):
+            item = QListWidgetItem(f"👤 {ar['name']}")
+            item.setData(Qt.ItemDataRole.UserRole, ("artist", ar["id"]))
+            self.lib_list.addItem(item)
+        for al in res.get("albums", []):
+            item = QListWidgetItem(f"💿 {al['name']}")
+            item.setData(Qt.ItemDataRole.UserRole, ("album", al["id"]))
+            self.lib_list.addItem(item)
+        tracks = res.get("tracks", [])
+        for idx, tr in enumerate(tracks):
+            item = QListWidgetItem(f"♫ {tr['title']} — {tr.get('artist', '')}")
+            item.setData(Qt.ItemDataRole.UserRole, ("track", idx, tracks))
+            self.lib_list.addItem(item)
+
+    def _lib_go_back(self) -> None:
+        if self._lib_mode == "album" and self._lib_artist:
+            self._load_artist(self._lib_artist["id"])
+        else:
+            self._load_artists()
+
+    def _on_lib_clicked(self, item: QListWidgetItem) -> None:
+        payload = item.data(Qt.ItemDataRole.UserRole)
+        if not payload:
+            return
+        kind = payload[0]
+        if kind == "artist":
+            self._load_artist(payload[1])
+        elif kind == "album":
+            self._load_album(payload[1])
+        elif kind == "track":
+            _, idx, tracks = payload
+            self._set_queue_and_play(tracks, idx)
+
+    def _play_current_album(self) -> None:
+        if self._lib_album and self._lib_album.get("tracks"):
+            self._set_queue_and_play(self._lib_album["tracks"], 0)
+
+    def _load_playlists(self) -> None:
+        self._pl_current = None
+        self.btn_pl_back.hide()
+        self.btn_pl_play.hide()
+        self.lbl_pl_title.setText("Playlists")
+        self.pl_list.clear()
+        try:
+            pls = self.client.playlists()
+        except PirataError:
+            return
+        for p in pls:
+            item = QListWidgetItem(f"{p['name']}  ({p.get('n', 0)} faixas)")
+            item.setData(Qt.ItemDataRole.UserRole, ("pl", p["id"]))
+            self.pl_list.addItem(item)
+
+    def _on_pl_clicked(self, item: QListWidgetItem) -> None:
+        payload = item.data(Qt.ItemDataRole.UserRole)
+        if not payload:
+            return
+        if payload[0] == "pl":
+            try:
+                data = self.client.playlist(payload[1])
+            except PirataError as e:
+                QMessageBox.warning(self, "Playlist", str(e))
+                return
+            self._pl_current = data
+            self.btn_pl_back.show()
+            self.btn_pl_play.show()
+            self.lbl_pl_title.setText(data["name"])
+            self.pl_list.clear()
+            tracks = data.get("tracks", [])
+            for idx, tr in enumerate(tracks, start=1):
+                ti = QListWidgetItem(f"{idx:02d}  {tr['title']} — {tr.get('artist', '')}")
+                ti.setData(Qt.ItemDataRole.UserRole, ("track", idx - 1, tracks))
+                self.pl_list.addItem(ti)
+        elif payload[0] == "track":
+            _, idx, tracks = payload
+            self._set_queue_and_play(tracks, idx)
+
+    def _play_current_playlist(self) -> None:
+        if self._pl_current and self._pl_current.get("tracks"):
+            self._set_queue_and_play(self._pl_current["tracks"], 0)
+
+    # ---- Fila & Reprodução ----
+    def _set_queue_and_play(self, tracks: list[dict], index: int) -> None:
+        self._queue = list(tracks)
+        self._refresh_queue_widget()
+        self._play_index(index)
+
+    def _refresh_queue_widget(self) -> None:
+        self.queue_list.clear()
+        for idx, tr in enumerate(self._queue, start=1):
+            item = QListWidgetItem(f"{idx:02d}  {tr['title']} — {tr.get('artist', '')}")
+            item.setData(Qt.ItemDataRole.UserRole, idx - 1)
+            self.queue_list.addItem(item)
+
+    def _on_queue_clicked(self, item: QListWidgetItem) -> None:
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(idx, int):
+            self._play_index(idx)
+
+    def _play_index(self, idx: int) -> None:
+        if not (0 <= idx < len(self._queue)):
+            return
+        self._queue_idx = idx
+        tr = self._queue[idx]
+        self.queue_list.setCurrentRow(idx)
+
+        self.lbl_title.setText(tr["title"])
+        self.lbl_artist.setText(tr.get("artist") or "Artista desconhecido")
+        self.lbl_album.setText(tr.get("album") or "")
+        self.lbl_album.setVisible(bool(tr.get("album")))
+        self.setWindowTitle(f"{tr['title']} — Rádio Pirata")
+
+        self.lbl_cover.clear()
+        self.player_card.set_album(None)
+        self._ended = False
+        if tr.get("cov") and tr.get("album_id"):
+            cov_path = self.client.cover_path("album", tr["album_id"])
+            self._current_cover_path = cov_path
+            self._request_cover(cov_path)
+        else:
+            self._current_cover_path = None
+
+        if local_path := tr.get("local_path"):
+            self.engine.play_url(local_path)
+        else:
+            self.engine.play_url(self.client.stream_url(tr["id"]), self.client.cookie_header())
+        self._on_paused(False)
+
+    def play_next(self) -> None:
+        if not self._queue:
+            return
+        if self._shuffle and len(self._queue) > 1:
+            choices = [i for i in range(len(self._queue)) if i != self._queue_idx]
+            self._play_index(random.choice(choices))
+            return
+        nxt = self._queue_idx + 1
+        if nxt < len(self._queue):
+            self._play_index(nxt)
+        elif self._repeat == 1:
+            self._play_index(0)
+
+    def play_prev(self) -> None:
+        if not self._queue:
+            return
+        if self._queue_idx > 0:
+            self._play_index(self._queue_idx - 1)
+        elif self._repeat == 1:
+            self._play_index(len(self._queue) - 1)
+
+    def _on_eof(self) -> None:
+        self._ended = True
+        self._on_paused(True)
+        if self._repeat == 2 and self._queue_idx >= 0:
+            self._play_index(self._queue_idx)
+        else:
+            self.play_next()
+
+    def _on_playback_failed(self) -> None:
+        self._ended = True
+        self._on_paused(True)
+        self._notice("Não foi possível reproduzir esta faixa.", 6000)
+
+    def _appearance(self):
+        dialog = Appearance(self)
+        album = QCheckBox("Vidro fumê com as cores da capa", dialog)
+        album.setToolTip("Usa o brilho ambiente. Sem capa, mantém a cor de destaque.")
+        album.setChecked(self.player_card.album_light)
+        album.toggled.connect(self._set_album_light)
+        dialog.layout().insertWidget(dialog.layout().count() - 1, album)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _set_album_light(self, enabled):
+        self.player_card.album_light = enabled
+        self.player_card.update()
+        self._settings.setValue("albumLight", enabled)
+
+    def set_appearance(self, color, light):
+        if (color, light) == (self.color, self.light):
+            return
+        changed = color != self.color
+        self.color, self.light = color, light
+        self.accent = COLORS[color]
+        if changed:
+            self._apply_theme()
+        self.player_card.update()
+        save_appearance(self._settings, color, light)
+
+    def _apply_theme(self):
+        app = QApplication.instance()
+        palette = app.palette()
+        palette.setColor(QPalette.ColorRole.Highlight, QColor(self.accent))
+        palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#111315"))
+        app.setPalette(palette)
+        app.setStyleSheet(stylesheet(self.accent, RADIO_QSS))
+        self.wave.set_accent(self.accent)
+        self.lbl_cover.update()
+        self._update_repeat_style()
+        self._toggle_shuffle()
+
+    def _toggle_shuffle(self) -> None:
+        self._shuffle = self.btn_shuffle.isChecked()
+        self.btn_shuffle.setIcon(control_icon("shuffle", self.accent if self._shuffle else "#c4c4c6"))
+
+    def _cycle_repeat(self) -> None:
+        self._repeat = (self._repeat + 1) % 3
+        self._update_repeat_style()
+
+    def _update_repeat_style(self) -> None:
+        label = ("Repetição desligada", "Repetir fila", "Repetir faixa")[self._repeat]
+        self.btn_repeat.setAccessibleName(label)
+        self.btn_repeat.setToolTip(label)
+        symbol = "repeat_one" if self._repeat == 2 else "repeat"
+        self.btn_repeat.setIcon(control_icon(symbol, self.accent if self._repeat else "#c4c4c6"))
+
+    def _cycle_speed(self) -> None:
+        self._speed_idx = (self._speed_idx + 1) % len(self._speeds)
+        sp = self._speeds[self._speed_idx]
+        self.engine.set_speed(sp)
+        self.btn_speed.setText(f"{sp}×")
+
+    def _toggle_mute(self) -> None:
+        muted = self.engine.toggle_mute()
+        self.btn_mute.setIcon(control_icon("mute" if muted else "sound"))
+        self.btn_mute.setToolTip("Ativar som (M)" if muted else "Silenciar (M)")
+        self.btn_mute.setAccessibleName(self.btn_mute.toolTip())
+
+    def _on_pos(self, pos: float, dur: float) -> None:
+        self._duration = dur
+        if not self._seeking and dur > 0:
+            self.seek_slider.setValue(int(min(1.0, max(0.0, pos / dur)) * 1000))
+        self.lbl_pos.setText(_fmt_time(pos))
+        self.lbl_dur.setText(_fmt_time(dur))
+
+    def _on_seek_released(self) -> None:
+        self._seeking = False
+        if self._duration > 0:
+            target = (self.seek_slider.value() / 1000.0) * self._duration
+            self.engine.seek_abs(target)
+
+    def _toggle_play(self):
+        if not self._queue:
+            self._choose_local_files()
+        elif self._ended:
+            self._play_index(max(0, self._queue_idx))
+        else:
+            self.engine.toggle_pause()
+
+    def _on_paused(self, paused: bool) -> None:
+        paused = paused or self._ended
+        state = "EM ESPERA" if self._ended else ("EM PAUSA" if paused else "TOCANDO")
+        self.status.setText(f"●  {state}")
+        self.btn_play.setAccessibleName("Reproduzir" if paused else "Pausar")
+        self.btn_play.setToolTip(self.btn_play.accessibleName())
+        self.btn_play.setIcon(control_icon("play" if paused else "pause", "#111315"))
+        self.wave.set_playing(not paused and self._queue_idx >= 0)
+
+    def closeEvent(self, event) -> None:
+        self.engine.shutdown()
+        super().closeEvent(event)

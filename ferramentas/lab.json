@@ -1,0 +1,11 @@
+{
+  "id": "ferramentas",
+  "name": "Ferramentas",
+  "description": "Utilitários, foco e organização",
+  "icon": "✦",
+  "container": "ferramentas",
+  "port": 80,
+  "containers_auxiliares": [
+    "pesquisa-reversa"
+  ]
+}

@@ -1,0 +1,59 @@
+services:
+  ferramentas:
+    image: docker.io/library/nginx:stable-alpine
+    container_name: ferramentas
+    depends_on:
+      - pesquisa-reversa
+    ports:
+      - "${FERRAMENTAS_BIND:-127.0.0.1}:${FERRAMENTAS_PORT:-8140}:80"
+    security_opt:
+      - label=disable
+    volumes:
+      - ./index.html:/usr/share/nginx/html/index.html:ro
+      - ./lista/ver-depois.html:/usr/share/nginx/html/lista/index.html:ro
+      - ./lista/ver-depois.html:/usr/share/nginx/html/lista/ver-depois.html:ro
+      - ./otempo/index.html:/usr/share/nginx/html/otempo/index.html:ro
+      - ./otempo/css:/usr/share/nginx/html/otempo/css:ro
+      - ./otempo/js:/usr/share/nginx/html/otempo/js:ro
+      - ./otempo/assets:/usr/share/nginx/html/otempo/assets:ro
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - lab
+      - reversa
+    restart: unless-stopped
+
+  pesquisa-reversa:
+    build:
+      context: ./pesquisa-reversa
+      dockerfile: Containerfile
+    image: localhost/pesquisa-reversa:latest
+    container_name: pesquisa-reversa
+    security_opt:
+      - label=disable
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8000
+      - UPLOAD_DIR=/srv/uploads
+      - IMAGE_TTL_SECONDS=${PESQUISA_REVERSA_TTL:-600}
+      - MAX_FILE_SIZE_MB=${PESQUISA_REVERSA_MAX_MB:-15}
+      - PUBLIC_BASE_URL=${PESQUISA_REVERSA_PUBLIC_URL:-}
+      - TUNNEL_PROVIDER=${PESQUISA_REVERSA_TUNNEL:-}
+    volumes:
+      - pesquisa-imagens:/srv/uploads
+    # Só o nginx de Ferramentas participa da rede do lab e da rede da pesquisa.
+    networks:
+      - reversa
+    restart: unless-stopped
+
+networks:
+  lab:
+    name: lab
+    external: true
+  reversa:
+    name: ferramentas-reversa
+
+volumes:
+  pesquisa-imagens:

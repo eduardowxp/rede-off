@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b0c10">
+<meta name="referrer" content="no-referrer">
+<title>Tubee Downloads</title>
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="stylesheet" href="/style.css?v=6">
+</head>
+<body>
+<div class="wrap">
+  <header class="box bar">
+    <a class="brand" href="/" aria-label="Tubee Downloads, início"><img src="/logo.png" alt="Tubee Downloads"></a>
+    <a class="engine-alert" id="engine-alert" href="#update-engine" hidden>Atualização disponível ↓</a>
+    <a class="back" id="tubee-link" href="#" target="_blank" rel="noopener noreferrer" hidden>ir para o Tubee ↗</a>
+  </header>
+
+  <main class="box page">
+    <form class="add" id="analyze">
+      <label class="sr" for="url">Link do vídeo ou playlist</label>
+      <input id="url" type="text" inputmode="url" placeholder="cole o link de um vídeo ou playlist e aperte Enter" autocomplete="off" spellcheck="false">
+      <button class="btn btn-primary" type="submit" id="analyze-btn">analisar</button>
+    </form>
+    <label class="pl-opt"><input type="checkbox" id="want-pl"> baixar playlist inteira (quando o link tiver <code>list=</code>)</label>
+    <p class="msg" id="msg" role="status"></p>
+
+    <section id="preview" hidden></section>
+
+    <section class="sec">
+      <div class="sec-head">
+        <h2>downloads</h2>
+        <button class="btn btn-ghost" type="button" id="clear" hidden>limpar concluídos</button>
+      </div>
+      <div class="interval">
+        <label for="interval">Intervalo entre downloads</label>
+        <select id="interval" disabled>
+          <option value="0">sem pausa</option>
+          <option value="5">5 segundos</option>
+          <option value="10" selected>10 segundos</option>
+          <option value="20">20 segundos</option>
+          <option value="30">30 segundos</option>
+          <option value="60">1 minuto</option>
+          <option value="120">2 minutos</option>
+          <option value="300">5 minutos</option>
+        </select>
+        <span id="interval-msg" role="status"></span>
+      </div>
+      <ul class="jobs" id="jobs"></ul>
+      <p class="empty" id="jobs-empty">Nenhum download ainda. Cole um link acima.</p>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span id="foot">yt-dlp</span>
+    <span id="engine-msg" role="status"></span>
+    <button class="btn btn-ghost" id="check-engine" type="button">verificar atualizações</button>
+    <button class="btn btn-primary" id="update-engine" type="button" hidden>atualizar yt-dlp</button>
+  </footer>
+</div>
+<script src="/app.js?v=5"></script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+FROM docker.io/library/debian:13-slim
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends kiwix-tools \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY iniciar.sh /usr/local/bin/iniciar-wiki
+
+EXPOSE 8000
+
+CMD ["sh", "/usr/local/bin/iniciar-wiki"]
