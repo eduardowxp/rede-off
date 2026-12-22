@@ -115,7 +115,7 @@ class TubeeFrame(FloatingFrame):
         self.blur.apply(host, rect, 30)
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            glass(painter, rect, 30, blurred=bool(self.blur.atom),
+            glass(painter, rect, 30, blurred=bool(self.blur.atom), dense=self.blur.mode == "solid",
                   tints=self.tints if host.topbar.isVisible() else None,
                   cover_center=QPointF(190, 240), halo_radius=520)
 

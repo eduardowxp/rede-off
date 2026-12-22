@@ -47,10 +47,10 @@ class Moldura(FloatingFrame):
         m = 0 if janela.isFullScreen() or janela.isMaximized() else self.margin
         rect = QRectF(self.rect()).adjusted(m, m, -m, -m)
         radius = 32 if m else 0
-        self.blur.apply(janela, rect, radius)
+        self.blur.apply(janela, rect, radius, not janela.config.get("vidro"))
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            glass(painter, rect, radius, dense=not janela.config.get("vidro"),
+            glass(painter, rect, radius, dense=self.blur.mode == "solid",
                   light=CLARO, blurred=bool(self.blur.atom))
 
 

@@ -577,10 +577,10 @@ class SilicaPlayer(QWidget):
         p.scale(scale, scale)
         radius = 58 if self.compact else 32
         rect = QRectF(16+bounds.x()/scale, 15, bounds.width()/scale-32, 116 if self.compact else 748)
-        self.blur.apply(self, p.worldTransform().mapRect(rect), radius*scale)
+        self.blur.apply(self, p.worldTransform().mapRect(rect), radius*scale, self.dense)
         center = QPointF(74, 73) if self.compact else panel.ART.center() + QPointF(self.player_offset/scale, 0)
         glass(p, rect, radius, blurred=bool(self.blur.atom),
-              light=self.light, dense=self.dense, tints=self.tints, cover_center=center, halo_radius=255 if self.compact else 365)
+              light=self.light, dense=self.blur.mode == "solid", tints=self.tints, cover_center=center, halo_radius=255 if self.compact else 365)
         if not self.compact:
             p.setClipRect(rect)
             p.translate(self.player_offset/self.scale, 0)

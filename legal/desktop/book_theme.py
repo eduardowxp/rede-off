@@ -52,11 +52,11 @@ class BookFrame(FloatingFrame):
         m = 0 if host.isFullScreen() or host.isMaximized() else self.margin
         rect = QRectF(self.rect()).adjusted(m, m, -m, -m)
         radius = 32 if m else 0
-        self.blur.apply(host, rect, radius)
+        self.blur.apply(host, rect, radius, host.opaque)
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             glass(painter, rect, radius, blurred=bool(self.blur.atom),
-                  dense=host.opaque, light=host.light)
+                  dense=self.blur.mode == "solid", light=host.light)
 
 
 def stylesheet(light, name):

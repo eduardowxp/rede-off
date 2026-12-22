@@ -1,6 +1,12 @@
 """Sílica 3.0 · superfícies e controles independentes para PySide6."""
 import ctypes as c
 import math
+from pathlib import Path
+from PySide6.QtCore import QProcess, QTimer, QEvent
+from PySide6.QtGui import QImage, QTransform
+from PySide6.QtCore import QSettings, QObject, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import QMenu
 
 from PySide6.QtCore import QPointF, QRectF, QEasingCurve, Qt, QVariantAnimation
 from PySide6.QtGui import QBrush, QPainter, QPainterPath, QPolygonF, QColor, QFont, QFontMetricsF, QLinearGradient, QPen, QRadialGradient
@@ -70,11 +76,94 @@ def blur_rectangles(rect, radius, ratio):
     return rows
 
 
-class Blur:
+EFFECTS = {"auto":"Automático", "crystal":"Cristal", "glass":"Vidro", "solid":"Sólido", "frost":"Fosco · papel de parede"}
+
+
+def effective_mode(choice, available, opaque=False):
+    if opaque or choice == "solid":
+        return "solid"
+    if choice in ("auto", "crystal") and available:
+        return "crystal"
+    return "glass"
+
+
+class EffectBus(QObject):
+    changed = Signal()
+    backdrop = Signal()
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.image = QImage()
+        self.attempted = False
+        self.reader = QProcess(self)
+        self.reader.finished.connect(self.loaded)
+        self.timeout = QTimer(self, singleShot=True, interval=5000)
+        self.timeout.timeout.connect(self.reader.kill)
+        parent.aboutToQuit.connect(self.stop)
+
+    def stop(self):
+        self.timeout.stop()
+        if self.reader.state() != QProcess.NotRunning:
+            self.reader.kill()
+            self.reader.waitForFinished(500)
+
+    def load(self):
+        if self.attempted or QApplication.platformName() != "xcb":
+            return
+        self.attempted = True
+        self.reader.start("/usr/bin/python3", ["-I", str(Path(__file__).with_name("wallpaper.py"))])
+        self.timeout.start()
+
+    def loaded(self, code, status):
+        self.timeout.stop()
+        data = self.reader.readAllStandardOutput()
+        if self.attempted and not code and status == QProcess.NormalExit:
+            self.image = QImage.fromData(data,"PNG")
+            self.backdrop.emit()
+
+    def clear(self):
+        self.attempted = False
+        self.stop()
+        self.image = QImage()
+
+
+def paint_wallpaper(p, rect, radius, image, strength=.16):
+    widget = p.device()
+    if image.isNull() or not isinstance(widget, QWidget):
+        return
+    screen = widget.screen().virtualGeometry()
+    origin = widget.mapFromGlobal(screen.topLeft())
+    target = QRectF(origin.x(), origin.y(), screen.width(), screen.height())
+    p.save()
+    clip = QPainterPath()
+    clip.addRoundedRect(rect, radius, radius)
+    p.setClipPath(clip, Qt.IntersectClip)
+    p.setWorldTransform(QTransform())
+    p.setRenderHint(QPainter.SmoothPixmapTransform)
+    p.setOpacity(strength)
+    p.drawImage(target, image)
+    p.restore()
+
+
+
+class Blur(QObject):
     """Usa a conexão do próprio Qt para manter a ordem de criação e atualização."""
     def __init__(self):
+        super().__init__()
         self.last = None
         self.atom = 0
+        self.supported = 0
+        app = QApplication.instance()
+        if not hasattr(app, "_silica_effects"):
+            app._silica_effects = EffectBus(app)
+        self.bus = app._silica_effects
+        self.bus.changed.connect(self.refresh)
+        self.bus.backdrop.connect(self.repaint_host)
+        self.settings = QSettings("Silica", "Effects")
+        self.choice = self.read_choice()
+        self.shortcut = None
+        self.opaque = False
+        self.mode = effective_mode(self.choice, False)
         if QApplication.platformName() != "xcb":
             return
         try:
@@ -87,11 +176,131 @@ class Blur:
             lib.XChangeProperty.argtypes = [c.c_void_p, c.c_ulong, c.c_ulong, c.c_ulong,
                                             c.c_int, c.c_int, c.POINTER(c.c_ulong), c.c_int]
             self.change = lib.XChangeProperty
-            self.atom = lib.XInternAtom(self.display, b"_KDE_NET_WM_BLUR_BEHIND_REGION", 1)
+            self.lib = lib
+            ptr, num = c.c_void_p, c.c_ulong
+            lib.XDefaultScreen.argtypes = [ptr]
+            lib.XDefaultRootWindow.argtypes = [ptr]
+            lib.XDefaultRootWindow.restype = num
+            lib.XGetSelectionOwner.argtypes = [ptr, num]
+            lib.XGetSelectionOwner.restype = num
+            lib.XDeleteProperty.argtypes = [ptr, num, num]
+            lib.XFree.argtypes = [ptr]
+            lib.XGetWindowProperty.argtypes = [ptr,num,num,c.c_long,c.c_long,c.c_int,num,
+                c.POINTER(num),c.POINTER(c.c_int),c.POINTER(num),c.POINTER(num),c.POINTER(ptr)]
+            self.probe()
         except (AttributeError, OSError, TypeError):
             self.atom = 0
 
-    def apply(self, widget, rect, radius):
+    def probe(self):
+        # An atom can survive a compositor change. Require an active owner
+        # and a root advertisement, never just the atom name.
+        lib, display = self.lib, self.display
+        self.supported = 0
+        screen = lib.XDefaultScreen(display)
+        owner = lib.XInternAtom(display, f"_NET_WM_CM_S{screen}".encode(), 1)
+        blur = lib.XInternAtom(display, b"_KDE_NET_WM_BLUR_BEHIND_REGION", 1)
+        if not (owner and blur and lib.XGetSelectionOwner(display, owner)):
+            return
+        root = lib.XDefaultRootWindow(display)
+        for prop in (blur,lib.XInternAtom(display,b"_NET_SUPPORTED",1)):
+            if not prop:
+                continue
+            kind, fmt, count, left, data = c.c_ulong(), c.c_int(), c.c_ulong(), c.c_ulong(), c.c_void_p()
+            result = lib.XGetWindowProperty(display,root,prop,0,4096,0,0,
+                c.byref(kind),c.byref(fmt),c.byref(count),c.byref(left),c.byref(data))
+            try:
+                if result or not kind.value:
+                    continue
+                if prop == blur or (kind.value == 4 and fmt.value == 32 and data.value and
+                        blur in c.cast(data,c.POINTER(c.c_ulong))[:count.value]):
+                    self.supported = blur
+                    return
+            finally:
+                if data.value:
+                    lib.XFree(data)
+
+    def read_choice(self):
+        value = self.settings.value("mode","auto",type=str)
+        return value if value in EFFECTS else "auto"
+
+    def refresh(self, *_):
+        before = self.choice,self.supported
+        self.settings.sync()
+        self.choice = self.read_choice()
+        if hasattr(self,"lib"):
+            self.probe()
+        if before == (self.choice,self.supported):
+            return
+        self.last = None
+        if self.choice != "frost":
+            self.bus.clear()
+        self.repaint_host()
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Move and self.choice == "frost":
+            self.repaint_host()
+        return False
+
+    def repaint_host(self):
+        if self.shortcut:
+            host = self.shortcut.parent()
+            host.update()
+            for child in host.findChildren(QWidget, options=Qt.FindDirectChildrenOnly):
+                if child.isVisible():
+                    child.update()
+
+    def choose(self, mode):
+        if mode not in EFFECTS:
+            raise ValueError(mode)
+        if mode == "frost" and self.choice == mode:
+            self.bus.clear()
+            self.repaint_host()
+        self.settings.setValue("mode",mode)
+        self.settings.sync()
+        self.bus.changed.emit()
+
+    def on_state(self, state):
+        if state == Qt.ApplicationActive:
+            self.refresh()
+
+    def menu(self):
+        self.refresh()
+        widget = self.shortcut.parent()
+        menu = QMenu(widget)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
+        menu.addAction("Sílica · todos os aplicativos").setEnabled(False)
+        for key, name in EFFECTS.items():
+            action = menu.addAction(name)
+            action.setCheckable(True)
+            action.setChecked(key == self.choice)
+            action.triggered.connect(lambda checked, k=key: self.choose(k))
+        menu.addSeparator()
+        actual = self.mode
+        note = "Fundo opaco no aplicativo" if self.opaque else "Em uso · " + EFFECTS[actual]
+        menu.addAction(note).setEnabled(False)
+        if not self.supported:
+            menu.addAction("Cristal indisponível nesta sessão").setEnabled(False)
+        menu.popup(widget.mapToGlobal(widget.rect().center()))
+
+    def apply(self, widget, rect, radius, opaque=False):
+        if not self.shortcut:
+            self.setParent(widget)
+            widget.installEventFilter(self)
+            self.shortcut = QShortcut(QKeySequence("Ctrl+Alt+Shift+G"),widget)
+            self.shortcut.activated.connect(self.menu)
+            QApplication.instance().applicationStateChanged.connect(self.on_state)
+        self.opaque = opaque
+        self.mode = effective_mode(self.choice,self.supported,opaque)
+        if self.choice == "frost" and not opaque:
+            self.bus.load()
+            if not self.bus.image.isNull():
+                self.mode = "frost"
+        widget._silica_frost = self.bus if self.mode == "frost" else None
+        previous = self.atom
+        self.atom = self.supported if self.mode == "crystal" else 0
+        if previous and not self.atom and widget.windowHandle():
+            self.lib.XDeleteProperty(self.display,int(widget.windowHandle().winId()),previous)
+            self.last = None
         if not self.atom or not widget.isVisible():
             return
         wid = int(widget.windowHandle().winId())
@@ -239,7 +448,9 @@ def _surface(p, rect, radius, lens, cursor, blurred, tints, cover_center, halo_r
         p.drawRoundedRect(rect.adjusted(-i, -i + 5, i, i + 5), radius+i, radius+i)
     # A lente é opcional para projetos antigos.
     # Sem desfoque, limite ainda mais a contribuição do texto da janela atrás.
-    alpha = 255 if dense else (242 if blurred else 250)
+    device = p.device()
+    bus = getattr(device.window(), "_silica_frost", None) if isinstance(device,QWidget) and not dense else None
+    alpha = 255 if dense or bus else (242 if blurred else 250)
     if light:
         rim = gradient(QLinearGradient(rect.topLeft(), rect.bottomRight()),
                        "#ffffffff", "#80ffffff", "#5390a1a9")
@@ -262,6 +473,8 @@ def _surface(p, rect, radius, lens, cursor, blurred, tints, cover_center, halo_r
     path.addRoundedRect(rect, radius, radius)
     p.setClipPath(path)
     p.setPen(Qt.PenStyle.NoPen)
+    if bus:
+        paint_wallpaper(p, rect, radius, bus.image, .12 if light else .16)
     if tints:
         album_light(p, rect, cover_center if cover_center is not None else rect.center(), halo_radius, tints)
     if lens:
@@ -318,10 +531,10 @@ class GlassPanel(QWidget):
         if rect.isEmpty():
             return
         if self.isWindow():
-            self.blur.apply(self, rect, radius)
+            self.blur.apply(self, rect, radius, self.dense)
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            glass(p, rect, radius, blurred=self.isWindow() and bool(self.blur.atom), dense=self.dense, light=self.light)
+            glass(p, rect, radius, blurred=self.isWindow() and bool(self.blur.atom), dense=self.dense or (self.isWindow() and self.blur.mode == "solid"), light=self.light)
 
 
 def slider(p, start, end, y, fraction, *, ink=SILVER):
